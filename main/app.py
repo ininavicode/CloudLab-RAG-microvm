@@ -211,7 +211,32 @@ async def query_documents(request: QueryRequest):
 
     try:
         t_bed = time.perf_counter_ns()
-        question_embedding = get_embedding(request.question)
+
+        # Create a fresh client just for this query as requested.
+        # We use a local variable to avoid race conditions and explicitly 
+        # close it to prevent socket/file-descriptor exhaustion (which 
+        # can cause the MicroVM to crash/terminate instantaneously).
+        local_bedrock = boto3.client(
+            "bedrock-runtime",
+            region_name=os.environ.get("AWS_REGION", "us-east-1")
+        )
+        
+        body = json.dumps({"inputText": request.question})
+        response = local_bedrock.invoke_model(
+            body=body,
+            modelId=BEDROCK_MODEL_ID,
+            accept="application/json",
+            contentType="application/json"
+        )
+        response_body = json.loads(response.get("body").read())
+        question_embedding = response_body.get("embedding")
+        
+        # Explicitly close to free up sockets
+        local_bedrock.close()
+        
+        if not question_embedding:
+            raise ValueError("Bedrock returned an empty embedding")
+            
         bedrock_ns = time.perf_counter_ns() - t_bed
 
         t_lance_open = time.perf_counter_ns()
