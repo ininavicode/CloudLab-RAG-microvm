@@ -42,6 +42,9 @@ zip -j app.zip Dockerfile app.py requirements.txt config.json
 echo "Uploading artifact to S3 ($CODE_BUCKET)..."
 aws s3 cp app.zip s3://$CODE_BUCKET/app.zip
 
+echo "Uploading testing PDFs to S3..."
+aws s3 sync ../testing/documents/ s3://$CODE_BUCKET/pdfs/ --exclude "*" --include "*.pdf"
+
 # Determine whether the image already exists using its ARN from list output,
 # since get-microvm-image only accepts ARNs but we don't have one yet at first run.
 echo "Checking if MicroVM image '$IMAGE_NAME' already exists..."
@@ -58,7 +61,8 @@ if [ -z "$IMAGE_ARN" ]; then
         --base-image-arn "$BASE_IMAGE_ARN" \
         --build-role-arn "$BUILD_ROLE_ARN" \
         --resources "[{\"minimumMemoryInMiB\": $BASELINE_MEMORY_MIB}]" \
-        --hooks '{"port":8080,"microvmImageHooks":{"ready":"ENABLED","readyTimeoutInSeconds":60},"microvmHooks":{"run":"ENABLED","runTimeoutInSeconds":60,"resume":"ENABLED","resumeTimeoutInSeconds":60,"suspend":"ENABLED","suspendTimeoutInSeconds":60,"terminate":"ENABLED","terminateTimeoutInSeconds":60}}' \
+        --hooks '{"port":8080,"microvmImageHooks":{"ready":"ENABLED","readyTimeoutInSeconds":900},"microvmHooks":{"run":"ENABLED","runTimeoutInSeconds":60,"resume":"ENABLED","resumeTimeoutInSeconds":60,"suspend":"ENABLED","suspendTimeoutInSeconds":60,"terminate":"ENABLED","terminateTimeoutInSeconds":60}}' \
+        --additional-os-capabilities '["ALL"]' \
         --region $REGION)
     IMAGE_ARN=$(echo "$CREATE_OUTPUT" | jq -r '.imageArn')
 else
@@ -68,7 +72,8 @@ else
         --code-artifact "uri=s3://$CODE_BUCKET/app.zip" \
         --base-image-arn "$BASE_IMAGE_ARN" \
         --build-role-arn "$BUILD_ROLE_ARN" \
-        --hooks '{"port":8080,"microvmImageHooks":{"ready":"ENABLED","readyTimeoutInSeconds":60},"microvmHooks":{"run":"ENABLED","runTimeoutInSeconds":60,"resume":"ENABLED","resumeTimeoutInSeconds":60,"suspend":"ENABLED","suspendTimeoutInSeconds":60,"terminate":"ENABLED","terminateTimeoutInSeconds":60}}' \
+        --hooks '{"port":8080,"microvmImageHooks":{"ready":"ENABLED","readyTimeoutInSeconds":900},"microvmHooks":{"run":"ENABLED","runTimeoutInSeconds":60,"resume":"ENABLED","resumeTimeoutInSeconds":60,"suspend":"ENABLED","suspendTimeoutInSeconds":60,"terminate":"ENABLED","terminateTimeoutInSeconds":60}}' \
+        --additional-os-capabilities '["ALL"]' \
         --region $REGION
 fi
 

@@ -3,7 +3,7 @@ import os
 import json
 import time
 import subprocess
-from fastapi import BackgroundTasks
+import threading
 
 # Capture the exact moment the Python runtime starts executing our code
 _APP_INIT_START = time.perf_counter()
@@ -65,13 +65,9 @@ async def lifespan(app: FastAPI):
     s3_client_connection_creation_ms = round((time.perf_counter() * 1000) - s3_client_start, 3)
     
     if S3_BUCKET:
-        try:
-            t_emb_read = _perf()
-            s3_client.download_file(S3_BUCKET, "lancedb_snapshot.tar.gz", "/tmp/lancedb_snapshot.tar.gz")
-            subprocess.run(["tar", "-xzf", "/tmp/lancedb_snapshot.tar.gz", "-C", "/tmp"], check=True)
-            embeddings_read_ms = round(_perf() - t_emb_read, 3)
-        except Exception:
-            pass
+        # For this test, we do NOT download the tarball from S3, 
+        # as the data is already in the snapshot and we want to test cold disk reads.
+        pass
 
     embeddings = BedrockEmbeddings(
         region_name=os.environ.get("AWS_REGION", "us-east-1"),
@@ -93,10 +89,106 @@ class QueryRequest(BaseModel):
 class IngestRequest(BaseModel):
     s3_key: str
 
+ready_ingestion_started = False
+ready_ingestion_completed = False
+
+def do_ready_ingestion():
+    global ready_ingestion_completed, embeddings, db, s3_client
+    try:
+        print("[ready_hook] Starting background ingestion of all PDFs in S3...")
+        if not S3_BUCKET:
+            print("[ready_hook] S3_BUCKET not set. Skipping ingestion.")
+            ready_ingestion_completed = True
+            return
+
+        if not s3_client:
+            s3_client = boto3.client("s3", region_name=os.environ.get("AWS_REGION", "us-east-1"))
+        
+        if not embeddings:
+            embeddings = BedrockEmbeddings(
+                region_name=os.environ.get("AWS_REGION", "us-east-1"),
+                model_id=BEDROCK_MODEL_ID
+            )
+            
+        if not db:
+            db = lancedb.connect(LANCEDB_PATH)
+
+        create_table = False
+        try:
+            table = db.open_table(TABLE_NAME)
+        except Exception:
+            create_table = True
+
+        if create_table:
+            schema = pa.schema([
+                pa.field("vector", pa.list_(pa.float32(), 1536)),
+                pa.field("text", pa.string()),
+            ])
+            table = db.create_table(TABLE_NAME, schema=schema)
+
+        response = s3_client.list_objects_v2(Bucket=S3_BUCKET, Prefix="pdfs/")
+        if 'Contents' not in response:
+            print("[ready_hook] No PDFs found in S3 under pdfs/ prefix.")
+        else:
+            ingested_count = 0
+            for obj in response['Contents']:
+                key = obj['Key']
+                if not key.endswith(".pdf"):
+                    continue
+                if ingested_count >= 2:
+                    print("[ready_hook] Reached limit of 2 documents for testing. Stopping ingestion.")
+                    break
+
+                print(f"[ready_hook] Ingesting {key}...")
+                
+                with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+                    tmp_path = tmp.name
+                    
+                s3_client.download_file(S3_BUCKET, key, tmp_path)
+                
+                splitter = CharacterTextSplitter(chunk_size=1000, chunk_overlap=200)
+                loader = PyPDFLoader(tmp_path)
+                docs = loader.load_and_split(splitter)
+                texts = [doc.page_content for doc in docs]
+                
+                os.remove(tmp_path)
+                
+                if texts:
+                    vectors = embeddings.embed_documents(texts)
+                    rows = [
+                        {"vector": vectors[i], "text": texts[i]}
+                        for i in range(len(texts))
+                    ]
+                    table.add(rows)
+                print(f"[ready_hook] Finished {key}.")
+                ingested_count += 1
+                
+        print("[ready_hook] Ingestion complete. Dropping OS page cache...")
+        subprocess.run(["sh", "-c", "sync; echo 3 > /proc/sys/vm/drop_caches"], check=True)
+        print("[ready_hook] Caches dropped.")
+        
+    except Exception as e:
+        print(f"[ready_hook] Error during ingestion: {e}")
+        traceback.print_exc()
+    finally:
+        ready_ingestion_completed = True
+
 @app.post("/aws/lambda-microvms/runtime/v1/ready")
 async def ready_hook():
-    """Hook called during image build to trigger the Firecracker snapshot."""
-    return {"status": "ready"}
+    """Hook called during image build to trigger the Firecracker snapshot.
+    Returns 503 while ingestion is in progress, 200 when done.
+    """
+    global ready_ingestion_started, ready_ingestion_completed
+    
+    if ready_ingestion_completed:
+        return {"status": "ready"}
+        
+    if not ready_ingestion_started:
+        ready_ingestion_started = True
+        t = threading.Thread(target=do_ready_ingestion, daemon=True)
+        t.start()
+        
+    raise HTTPException(status_code=503, detail="Ingesting documents, not ready yet")
 
 @app.post("/aws/lambda-microvms/runtime/v1/run")
 async def run_hook():
@@ -110,13 +202,7 @@ async def run_hook():
     s3_client_connection_creation_ms = round((time.perf_counter() * 1000) - s3_client_start, 3)
     
     if S3_BUCKET:
-        try:
-            t_emb_read = _perf()
-            s3_client.download_file(S3_BUCKET, "lancedb_snapshot.tar.gz", "/tmp/lancedb_snapshot.tar.gz")
-            subprocess.run(["tar", "-xzf", "/tmp/lancedb_snapshot.tar.gz", "-C", "/tmp"], check=True)
-            embeddings_read_ms = round(_perf() - t_emb_read, 3)
-        except Exception:
-            pass
+        pass
             
     t_start = _perf()
     embeddings = BedrockEmbeddings(
@@ -157,49 +243,16 @@ async def resume_hook():
 
 
 def _sync_lancedb_to_s3():
-    if S3_BUCKET and s3_client:
-        try:
-            subprocess.run(["tar", "-czf", "/tmp/lancedb_snapshot.tar.gz", "-C", "/tmp", "lancedb_data"], check=True)
-            s3_client.upload_file("/tmp/lancedb_snapshot.tar.gz", S3_BUCKET, "lancedb_snapshot.tar.gz")
-        except Exception as e:
-            print(f"Failed to sync LanceDB to S3: {e}")
+    pass
 
 @app.post("/aws/lambda-microvms/runtime/v1/suspend")
 async def suspend_hook():
     """Hook called before MicroVM suspends."""
-    _sync_lancedb_to_s3()
     return {"status": "suspended"}
 
 @app.post("/aws/lambda-microvms/runtime/v1/terminate")
 async def terminate_hook():
     """Hook called before MicroVM terminates."""
-    _sync_lancedb_to_s3()
-    return {"status": "terminated"}
-
-@app.post("/aws/lambda-microvms/runtime/v1/suspend")
-async def suspend_hook():
-    """Hook called before MicroVM suspends.
-    Flush pending writes, close connections, release resources.
-    """
-    if S3_BUCKET and s3_client:
-        try:
-            subprocess.run(["tar", "-czf", "/tmp/lancedb_snapshot.tar.gz", "-C", "/tmp", "lancedb_data"], check=True)
-            s3_client.upload_file("/tmp/lancedb_snapshot.tar.gz", S3_BUCKET, "lancedb_snapshot.tar.gz")
-        except Exception as e:
-            print(f"Failed to sync LanceDB to S3 on suspend: {e}")
-    return {"status": "suspended"}
-
-@app.post("/aws/lambda-microvms/runtime/v1/terminate")
-async def terminate_hook():
-    """Hook called before MicroVM terminates.
-    Flush data, notify external systems, clean up.
-    """
-    if S3_BUCKET and s3_client:
-        try:
-            subprocess.run(["tar", "-czf", "/tmp/lancedb_snapshot.tar.gz", "-C", "/tmp", "lancedb_data"], check=True)
-            s3_client.upload_file("/tmp/lancedb_snapshot.tar.gz", S3_BUCKET, "lancedb_snapshot.tar.gz")
-        except Exception as e:
-            print(f"Failed to sync LanceDB to S3 on terminate: {e}")
     return {"status": "terminated"}
 
 # ── Endpoints ──────────────────────────────────────────────────────────────────
