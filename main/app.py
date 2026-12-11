@@ -65,7 +65,7 @@ class ResourceSampler:
         samples = sampler.stop()  # list of dicts, one per sample tick
 
     Each sample dict contains:
-        cpu_percent   – CPU utilisation since previous sample (all cores, 0-100*n_cpus)
+        cpu_percent   – System-wide CPU utilisation (0-100%), same as what `top` shows.
         ram_rss_mb    – resident set size of this process in MiB
         disk_read_kb  – kilobytes read from disk since previous sample
         disk_write_kb – kilobytes written to disk since previous sample
@@ -77,9 +77,10 @@ class ResourceSampler:
         self._stop_event = threading.Event()
         self._samples: list = []
         self._thread: threading.Thread | None = None
+        # Used only for RAM measurement
         self._proc = psutil.Process()
-        # Prime the non-blocking cpu_percent so first real reading is meaningful
-        self._proc.cpu_percent(interval=None)
+        # Prime the system-wide cpu_percent so the first delta is meaningful
+        psutil.cpu_percent(interval=None)
         # Baseline disk counters (may be None on some platforms)
         self._last_disk = psutil.disk_io_counters()
         self._last_ts = time.perf_counter()
@@ -90,7 +91,8 @@ class ResourceSampler:
             elapsed_ms = round((now - self._last_ts) * 1000, 3)
             self._last_ts = now
 
-            cpu = self._proc.cpu_percent(interval=None)
+            # System-wide CPU utilisation (0-100%), already normalised by psutil
+            cpu = round(psutil.cpu_percent(interval=None), 2)
             rss_mb = round(self._proc.memory_info().rss / (1024 * 1024), 3)
 
             disk_read_kb = 0.0
@@ -117,8 +119,8 @@ class ResourceSampler:
         self._stop_event.clear()
         self._samples = []
         self._last_ts = time.perf_counter()
-        # Re-prime CPU counter right before we start so first delta is clean
-        self._proc.cpu_percent(interval=None)
+        # Re-prime system cpu_percent so the first sample delta is clean
+        psutil.cpu_percent(interval=None)
         self._last_disk = psutil.disk_io_counters()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()

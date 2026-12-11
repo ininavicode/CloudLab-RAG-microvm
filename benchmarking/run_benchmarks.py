@@ -168,7 +168,8 @@ def do_ingest_request(endpoint, token, s3_key):
             'lancedb_search_ms': 0.0,
             'vector_strip_ms': 0.0,
             'context_length_chars': 0,
-            'error': ''
+            'error': '',
+            'resource_samples': json_resp.get('resource_samples', []),
         }
     except Exception as e:
         end_ns = time.perf_counter_ns()
@@ -204,7 +205,8 @@ def do_ingest_request(endpoint, token, s3_key):
             'lancedb_search_ms': 0.0,
             'vector_strip_ms': 0.0,
             'context_length_chars': 0,
-            'error': err_msg
+            'error': err_msg,
+            'resource_samples': [],
         }
 
 def do_query_request(endpoint, token, question):
@@ -256,7 +258,8 @@ def do_query_request(endpoint, token, question):
             'chunking_ms': 0.0,
             'lance_table_open_ms': 0.0,
             'lance_insert_rows_ms': 0.0,
-            'error': ''
+            'error': '',
+            'resource_samples': json_resp.get('resource_samples', []),
         }
     except Exception as e:
         end_ns = time.perf_counter_ns()
@@ -292,8 +295,28 @@ def do_query_request(endpoint, token, question):
             'lance_table_open_ms': 0.0,
             'lance_insert_rows_ms': 0.0,
             'context_length_chars': 0,
-            'error': err_msg
+            'error': err_msg,
+            'resource_samples': [],
         }
+
+def build_timeseries_rows(benchmark_type, item_name, samples):
+    """
+    Converts a list of per-sample dicts from the server into flat CSV rows.
+    sample_interval_ms is the actual elapsed time between consecutive samples.
+    """
+    rows = []
+    for i, sample in enumerate(samples):
+        rows.append({
+            'benchmark_type': benchmark_type,
+            'item_name_or_query': item_name,
+            'sample_index': i,
+            'sample_interval_ms': sample.get('sample_interval_ms', 0.0),
+            'cpu_percent': sample.get('cpu_percent', 0.0),
+            'ram_rss_mb': sample.get('ram_rss_mb', 0.0),
+            'disk_read_kb': sample.get('disk_read_kb', 0.0),
+            'disk_write_kb': sample.get('disk_write_kb', 0.0),
+        })
+    return rows
 
 def build_result_row(benchmark_type, item_name, metrics):
     """
@@ -333,10 +356,11 @@ def run_ingest_suspended(args, region, endpoint, microvm_id):
     Benchmarks ingestion with the MicroVM suspended before each request.
     """
     results = []
+    timeseries_rows = []
     pdf_files = sorted(glob.glob(os.path.join(args.dir, '*.pdf')))
     if not pdf_files:
         print_progress(f"No PDF files found in directory: {args.dir}")
-        return results
+        return results, timeseries_rows
 
     import boto3
     s3 = boto3.client('s3', region_name=region)
@@ -351,18 +375,20 @@ def run_ingest_suspended(args, region, endpoint, microvm_id):
         if row['error']:
             print_progress(f"  Error: {row['error']}")
         results.append(row)
+        timeseries_rows.extend(build_timeseries_rows('ingest-suspended', os.path.basename(pdf_path), metrics.get('resource_samples', [])))
         
-    return results
+    return results, timeseries_rows
 
 def run_ingest_warm(args, region, endpoint, microvm_id):
     """
     Benchmarks ingestion on a continuously running (warm) MicroVM.
     """
     results = []
+    timeseries_rows = []
     pdf_files = sorted(glob.glob(os.path.join(args.dir, '*.pdf')))
     if not pdf_files:
         print_progress(f"No PDF files found in directory: {args.dir}")
-        return results
+        return results, timeseries_rows
 
     ensure_running(region, microvm_id)
     token = get_auth_token(region, microvm_id)
@@ -378,20 +404,22 @@ def run_ingest_warm(args, region, endpoint, microvm_id):
         if row['error']:
             print_progress(f"  Error: {row['error']}")
         results.append(row)
+        timeseries_rows.extend(build_timeseries_rows('ingest-warm', os.path.basename(pdf_path), metrics.get('resource_samples', [])))
         
-    return results
+    return results, timeseries_rows
 
 def run_query_suspended(args, region, endpoint, microvm_id):
     """
     Benchmarks querying with the MicroVM suspended before each request.
     """
     results = []
+    timeseries_rows = []
     try:
         with open(args.questions, 'r') as f:
             questions = json.load(f)
     except Exception as e:
         print_progress(f"Failed to load questions from {args.questions}: {e}")
-        return results
+        return results, timeseries_rows
         
     for i, question in enumerate(questions):
         print_progress(f"Query [{i+1}/{len(questions)}]: {question[:50]}...")
@@ -402,20 +430,22 @@ def run_query_suspended(args, region, endpoint, microvm_id):
         if row['error']:
             print_progress(f"  Error: {row['error']}")
         results.append(row)
+        timeseries_rows.extend(build_timeseries_rows('query-suspended', question, metrics.get('resource_samples', [])))
         
-    return results
+    return results, timeseries_rows
 
 def run_query_warm(args, region, endpoint, microvm_id):
     """
     Benchmarks querying on a continuously running (warm) MicroVM.
     """
     results = []
+    timeseries_rows = []
     try:
         with open(args.questions, 'r') as f:
             questions = json.load(f)
     except Exception as e:
         print_progress(f"Failed to load questions from {args.questions}: {e}")
-        return results
+        return results, timeseries_rows
         
     ensure_running(region, microvm_id)
     token = get_auth_token(region, microvm_id)
@@ -427,8 +457,34 @@ def run_query_warm(args, region, endpoint, microvm_id):
         if row['error']:
             print_progress(f"  Error: {row['error']}")
         results.append(row)
+        timeseries_rows.extend(build_timeseries_rows('query-warm', question, metrics.get('resource_samples', [])))
         
-    return results
+    return results, timeseries_rows
+
+def write_timeseries(timeseries_rows, output_path):
+    """
+    Writes the resource utilisation timeseries to a separate CSV file.
+    The path is derived from output_path by inserting '_timeseries' before the extension.
+    """
+    if not timeseries_rows:
+        print_progress("No timeseries data to write.")
+        return
+
+    base, ext = os.path.splitext(output_path)
+    ts_path = f"{base}_timeseries{ext}"
+    fieldnames = [
+        'benchmark_type', 'item_name_or_query', 'sample_index',
+        'sample_interval_ms', 'cpu_percent', 'ram_rss_mb',
+        'disk_read_kb', 'disk_write_kb',
+    ]
+    try:
+        with open(ts_path, 'w', newline='') as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames, restval=0, extrasaction='ignore')
+            writer.writeheader()
+            writer.writerows(timeseries_rows)
+        print_progress(f"Saved timeseries CSV to {ts_path}")
+    except Exception as e:
+        print_progress(f"Failed to write timeseries CSV: {e}")
 
 def write_report(results, output_path):
     """
@@ -511,16 +567,18 @@ def main():
 
     # Dispatch to appropriate mode handler
     results = []
+    timeseries_rows = []
     if args.mode == 'ingest-suspended':
-        results = run_ingest_suspended(args, region, args.endpoint, args.microvm_id)
+        results, timeseries_rows = run_ingest_suspended(args, region, args.endpoint, args.microvm_id)
     elif args.mode == 'ingest-warm':
-        results = run_ingest_warm(args, region, args.endpoint, args.microvm_id)
+        results, timeseries_rows = run_ingest_warm(args, region, args.endpoint, args.microvm_id)
     elif args.mode == 'query-suspended':
-        results = run_query_suspended(args, region, args.endpoint, args.microvm_id)
+        results, timeseries_rows = run_query_suspended(args, region, args.endpoint, args.microvm_id)
     elif args.mode == 'query-warm':
-        results = run_query_warm(args, region, args.endpoint, args.microvm_id)
+        results, timeseries_rows = run_query_warm(args, region, args.endpoint, args.microvm_id)
 
     write_report(results, args.output)
+    write_timeseries(timeseries_rows, args.output)
 
     # Print summary
     if results:
